@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         STV Chinese Learning Companion
 // @namespace    http://tampermonkey.net/
-// @version      2.17
+// @version      2.18
 // @description  Learn Chinese while reading: all learned phrases + N new (longest-first) kept phrases, pinyin/Hán-Việt/audio tooltips, Anki export
 // @author       You
 // @match        https://sangtacviet.com/truyen/*/*
@@ -2330,6 +2330,101 @@
         return buttonBarEl;
     }
 
+    /**
+     * The bar paints above everything (z-index 10000) — including the
+     * SITE's own dialogs. The reader settings sheet opens right under our
+     * buttons and its bottom row becomes untappable. So: hide the bar while
+     * a site overlay covers it, bring it back when that overlay closes.
+     *
+     * "Overlay" = an element painted at the bar's own coordinates that is
+     * positioned, reasonably large, not part of our UI, and either stacked
+     * (z-index >= 1) or a fixed panel with a solid background — a dialog
+     * that stacks purely by DOM order still counts. The size floor is what
+     * keeps the site's small fixed bits (the gear FAB, the domain watermark
+     * pill) from hiding the bar for good.
+     */
+    const OVERLAY_MIN_W_RATIO = 0.35; // of viewport width
+    const OVERLAY_MIN_H_RATIO = 0.20; // of viewport height
+    const OUR_UI_SELECTOR = '[id^="stv-"], [class^="stv-"], [class*=" stv-"]';
+
+    function hasSolidBackground(cs) {
+        if (cs.backgroundImage && cs.backgroundImage !== 'none') return true;
+        const m = /^rgba?\(([^)]+)\)$/.exec(cs.backgroundColor || '');
+        if (!m) return false;
+        const parts = m[1].split(',');
+        return parts.length < 4 || parseFloat(parts[3]) > 0.1;
+    }
+
+    function isSiteOverlay(el) {
+        if (!el || el === document.body || el === document.documentElement) return false;
+        if (el.closest && el.closest(OUR_UI_SELECTOR)) return false;
+        const cs = getComputedStyle(el);
+        if (cs.position !== 'fixed' && cs.position !== 'absolute' && cs.position !== 'sticky') return false;
+        if (cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity) === 0) return false;
+        const stacked = parseInt(cs.zIndex, 10) >= 1;
+        if (!stacked && !(cs.position === 'fixed' && hasSolidBackground(cs))) return false;
+        const r = el.getBoundingClientRect();
+        return r.width >= window.innerWidth * OVERLAY_MIN_W_RATIO &&
+               r.height >= window.innerHeight * OVERLAY_MIN_H_RATIO;
+    }
+
+    function overlayCoversBar() {
+        if (!buttonBarEl || !document.elementsFromPoint) return false;
+        // Hidden with visibility (not display) precisely so the rect stays
+        // measurable while hidden — that is how we notice the modal closing.
+        const r = buttonBarEl.getBoundingClientRect();
+        if (!r.width || !r.height) return false;
+        const xs = [r.left + 2, (r.left + r.right) / 2, r.right - 2];
+        const ys = [r.top + 2, (r.top + r.bottom) / 2, r.bottom - 2];
+        for (const x of xs) {
+            for (const y of ys) {
+                // elementsFromPoint returns the whole stack at the point,
+                // not just the topmost, so the covering dialog shows up
+                // whether or not our bar is currently painted over it.
+                for (const el of document.elementsFromPoint(x, y)) {
+                    if (isSiteOverlay(el)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    let barHiddenByOverlay = false;
+    function updateButtonBarVisibility() {
+        if (!buttonBarEl) return;
+        let covered = false;
+        try { covered = overlayCoversBar(); } catch (e) { covered = false; }
+        if (covered === barHiddenByOverlay) return;
+        barHiddenByOverlay = covered;
+        buttonBarEl.style.visibility = covered ? 'hidden' : 'visible';
+        buttonBarEl.style.pointerEvents = covered ? 'none' : 'auto';
+    }
+
+    let barVisibilityTimer = null;
+    function scheduleButtonBarVisibility() {
+        clearTimeout(barVisibilityTimer);
+        barVisibilityTimer = setTimeout(updateButtonBarVisibility, 120);
+    }
+
+    /**
+     * Re-check on anything that can open or close a site dialog. The poll
+     * only runs while the bar is hidden — a cheap guarantee that it comes
+     * back even if a close path fires no observable event.
+     */
+    function watchForSiteOverlays() {
+        if (!buttonBarEl) return;
+        new MutationObserver(scheduleButtonBarVisibility).observe(document.body, {
+            childList: true, subtree: true,
+            attributes: true, attributeFilter: ['style', 'class', 'hidden']
+        });
+        ['click', 'touchend', 'transitionend', 'animationend'].forEach(evt =>
+            document.addEventListener(evt, scheduleButtonBarVisibility, true));
+        window.addEventListener('resize', scheduleButtonBarVisibility);
+        window.addEventListener('scroll', scheduleButtonBarVisibility, { passive: true });
+        setInterval(() => { if (barHiddenByOverlay) updateButtonBarVisibility(); }, 1000);
+        scheduleButtonBarVisibility();
+    }
+
     function styleBarButton(button, color, hoverColor) {
         button.style.cssText = `
             padding: 10px 15px;
@@ -2899,6 +2994,7 @@
             addNewHighlightButton();
             addLearnButton();
             addDebugButton();
+            watchForSiteOverlays(); // step aside when the site opens a dialog
             addKeyboardShortcut();
             setupTooltipDelegation();
             monitorForNsbox();
