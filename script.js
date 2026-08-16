@@ -2,7 +2,7 @@
 // @name         STV Chinese Learning Companion
 // @namespace    http://tampermonkey.net/
 // @version      2.18
-// @description  Learn Chinese while reading: all learned phrases + N new (longest-first) kept phrases, pinyin/Hán-Việt/audio tooltips, Anki export
+// @description  Learn Chinese while reading: all learned phrases + N new (longest-first) kept phrases, pinyin/Hán-Việt/audio tooltips, copy chapter text
 // @author       You
 // @match        https://sangtacviet.com/truyen/*/*
 // @match        https://sangtacviet.vip/truyen/*/*
@@ -362,8 +362,8 @@
     /**
      * Single-character names break the machine translation badly (是, 了
      * etc. are everywhere and wreck whole sentences), so they are never
-     * materialized into story storage. They stay in the DB for Anki export
-     * and for Scan's known-character set.
+     * materialized into story storage. They stay in the DB for tooltip
+     * recognition and for Scan's known-character set.
      */
     function isMaterializable(phrase) {
         return [...phrase].length >= 2;
@@ -379,7 +379,7 @@
      * is arbitrary-but-consistent — the set doesn't reshuffle on re-render
      * or reload; variety comes from different chapters holding different
      * words. lastSeen/exposures are still tracked (for the "đã thuộc"
-     * suggestion and Anki) but no longer steer selection.
+     * suggestion) but no longer steer selection.
      * Single-character phrases are excluded (see isMaterializable).
      */
     // Stable, order-independent hash of a phrase → used only as a
@@ -1316,36 +1316,68 @@
     }
 
     // =====================================================================
-    // Anki export
+    // Copy chapter as plain text
     // =====================================================================
 
     /**
-     * Copy the whole DB as TSV, ready for Anki import (tab-separated):
-     * phrase, pinyin, hán việt, meaning (CC-CEDICT), status, exposures, added
+     * Rebuild the chapter exactly as it reads on screen — the mix of
+     * Vietnamese tokens and kept Chinese phrases — as plain text.
+     *
+     * The site blocks selection/copy, so this walks .contentbox itself
+     * instead of relying on the selection: <i> tokens contribute their
+     * rendered text (NOT the t attribute — that would give the Chinese
+     * source, not what's displayed), <br> becomes a newline, and every
+     * other element is descended into. Script-injected UI (tooltip,
+     * panel) lives outside .contentbox, so nothing of ours leaks in.
      */
-    async function exportAnkiTSV() {
-        const db = loadDB();
-        const phrases = Object.keys(db.phrases);
-        if (!phrases.length) {
-            showNotification('No phrases in learning DB yet', 'error');
+    function chapterPlainText() {
+        const boxes = document.querySelectorAll('.contentbox');
+        if (!boxes.length) return '';
+        const parts = [];
+        [...boxes].forEach(box => {
+            let out = '';
+            // The markup indents each <i> onto its own source line, so the
+            // separator text nodes hold newlines that are NOT paragraph
+            // breaks. Collapse all inline whitespace to single spaces and
+            // let <br> be the only thing that starts a new line.
+            const flat = s => s.replace(/\s+/g, ' ');
+            const walk = node => {
+                node.childNodes.forEach(n => {
+                    if (n.nodeType === Node.TEXT_NODE) {
+                        out += flat(n.textContent);
+                    } else if (n.nodeType === Node.ELEMENT_NODE) {
+                        if (n.tagName === 'BR') out += '\n';
+                        else if (n.tagName === 'SCRIPT' || n.tagName === 'STYLE') return;
+                        else if (n.tagName === 'I') out += flat(n.textContent);
+                        else walk(n);
+                    }
+                });
+            };
+            walk(box);
+            // Drop the site's "@Bạn đang đọc bản lưu…" banner line, tidy
+            // per-line whitespace, and collapse runs of blank lines to one.
+            out = out
+                .split('\n')
+                .map(line => line.replace(/[ \t ]+/g, ' ').trim())
+                .filter((line, i) => !(i === 0 && line.startsWith('@')))
+                .join('\n')
+                .replace(/\n{3,}/g, '\n\n')
+                .trim();
+            if (out) parts.push(out);
+        });
+        return parts.join('\n\n');
+    }
+
+    async function copyChapterText() {
+        const text = chapterPlainText();
+        if (!text) {
+            showNotification('Không tìm thấy nội dung chương trên trang', 'error');
             return;
         }
-        const dictOn = await isDictReady();
-        const rows = [];
-        for (const phrase of phrases) {
-            const info = db.phrases[phrase];
-            const py = getPinyin(phrase).replace(/\t/g, ' ');
-            let meaning = '';
-            if (dictOn) {
-                const m = await lookupMeaning(phrase);
-                if (m) meaning = m.text.replace(/\t/g, ' ');
-            }
-            rows.push([phrase, py, info.hv || '', meaning, info.status, info.exposures, info.added].join('\t'));
-        }
-        const ok = await copyToClipboard(rows.join('\n'));
+        const ok = await copyToClipboard(text);
         showNotification(ok
-            ? `Copied ${rows.length} phrases as TSV${dictOn ? ' (with CC-CEDICT)' : ' (no dict — load it for meanings)'}`
-            : 'Failed to copy', ok ? 'success' : 'error');
+            ? `Đã copy nội dung chương (${text.length.toLocaleString()} ký tự)`
+            : 'Copy thất bại', ok ? 'success' : 'error');
     }
 
     // =====================================================================
@@ -1389,7 +1421,7 @@
             </label>
             <div class="stv-panel-row stv-panel-buttons">
                 <button id="stv-apply-btn" title="Chọn cụm theo budget cho chương này và lưu vào kho — tải lại trang để hiển thị">Áp dụng</button>
-                <button id="stv-export-btn" title="Copy TSV (chữ, pinyin, Hán Việt, nghĩa) để import vào Anki">Xuất Anki</button>
+                <button id="stv-copytext-btn" title="Copy nội dung chương đang đọc dưới dạng văn bản thuần (không kèm HTML)">Copy chương</button>
             </div>
             <div class="stv-panel-row" id="stv-dict-row">
                 <span id="stv-dict-status">Từ điển: …</span>
@@ -1431,7 +1463,7 @@
             }
             updatePanelStats();
             refreshNewHighlight();
-            const singleNote = !isMaterializable(value) ? ' (1 ký tự: chỉ Anki + nhận diện)' : '';
+            const singleNote = !isMaterializable(value) ? ' (1 ký tự: chỉ nhận diện, không hiển thị)' : '';
             showNotification(result === 'added'
                 ? (isName
                     ? `Đã thêm "${value}" vào DB — nhưng đang là name tiếng Việt trong truyện này nên giữ nguyên`
@@ -1488,7 +1520,7 @@
 
         panelEl.querySelector('#stv-panel-close').addEventListener('click', togglePanel);
         panelEl.querySelector('#stv-apply-btn').addEventListener('click', applyBudgetNow);
-        panelEl.querySelector('#stv-export-btn').addEventListener('click', exportAnkiTSV);
+        panelEl.querySelector('#stv-copytext-btn').addEventListener('click', copyChapterText);
 
         panelEl.querySelector('#stv-dict-btn').addEventListener('click', async () => {
             const btn = panelEl.querySelector('#stv-dict-btn');
@@ -1669,7 +1701,7 @@
             statsEl.innerHTML =
                 `Đang học: <b>${learningTotal}</b>` +
                 ` · Đã thuộc: <b>${known.length}</b>` +
-                (singles ? ` · 1 ký tự: <b>${singles}</b> (chỉ Anki)` : '') +
+                (singles ? ` · 1 ký tự: <b>${singles}</b> (không hiển thị)` : '') +
                 `<br>Ký tự khác nhau: <b>${allChars.size}</b> (đã thuộc ${knownChars.size})` +
                 chapterInfo;
         }
@@ -1748,7 +1780,7 @@
         let verdict, cls;
         if (!phrase) { verdict = 'Nhập một cụm để kiểm tra.'; cls = 'info'; }
         else if (!inDB) { verdict = 'Chưa có trong kho học — bấm "Thêm" trong bảng Học để thêm.'; cls = 'no'; }
-        else if (!materializable) { verdict = 'Chỉ 1 ký tự → không bao giờ hiển thị (chỉ dùng cho Anki / nhận diện).'; cls = 'no'; }
+        else if (!materializable) { verdict = 'Chỉ 1 ký tự → không bao giờ hiển thị (chỉ dùng cho nhận diện).'; cls = 'no'; }
         else if (isName) { verdict = 'Đang là name tiếng Việt trong truyện này → luôn hiện nghĩa, không hiện chữ Trung.'; cls = 'no'; }
         else if (info.status === 'known' && !db.settings.showKnown) { verdict = 'Đã thuộc + đang TẮT "Hiện cụm đã thuộc" → bị ẩn. Bật lại trong bảng Học.'; cls = 'no'; }
         else if (!inText) { verdict = 'Không xuất hiện trong chương này → không được chọn (budget chỉ dành cho cụm có mặt).'; cls = 'no'; }
@@ -2779,7 +2811,7 @@
 
         const shownNow = siteReRender();
         const singleNote = !isMaterializable(chineseText)
-            ? ' (1 ký tự: chỉ truyện này + Anki, không tự lan)'
+            ? ' (1 ký tự: chỉ truyện này, không tự lan)'
             : '';
         showNotification(`Added "${chineseText}"${isNew ? ' (+learn DB)' : ''}${singleNote}${shownNow ? ' — nếu chưa hiện, tải lại trang (F5)!' : ' — tải lại trang để hiển thị!'}`, 'success');
     }
