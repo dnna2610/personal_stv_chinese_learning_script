@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         STV Chinese Learning Companion
 // @namespace    http://tampermonkey.net/
-// @version      2.18
-// @description  Learn Chinese while reading: all learned phrases + N new (longest-first) kept phrases, pinyin/Hán-Việt/audio tooltips, copy chapter text
+// @version      2.19
+// @description  Learn Chinese while reading: all learned phrases + N new (longest-first) kept phrases, pinyin/Hán-Việt/audio tooltips, download chapter as markdown
 // @author       You
 // @match        https://sangtacviet.com/truyen/*/*
 // @match        https://sangtacviet.vip/truyen/*/*
@@ -1316,68 +1316,213 @@
     }
 
     // =====================================================================
-    // Copy chapter as plain text
+    // Download chapter as markdown
     // =====================================================================
 
+    // Ad / anti-copy lines the source site injects into the chapter. A line
+    // matching LINE is dropped whole; INLINE matches are cut out of a line.
+    const CHAPTER_JUNK_LINE = [
+        /^Đọc trên web để có chất lượng dịch cao/i,
+        /UUKANSHU.*Hoan nghênh/i,
+        /UU看书.*欢迎/,
+        /欢迎广大书友光临阅读/,
+    ];
+    const CHAPTER_JUNK_INLINE = [
+        /\s*(?:[\w-]+\.)*uukanshu\.com\s*/gi,
+        /\s*UU(?:KANSHU)?\s*看书\s*/gi,
+        /\s*UUKANSHU\s*(?:đọc sách)?\s*/gi,
+    ];
+
+    // `joiner` replaces a cut: a space for Vietnamese, nothing for Chinese.
+    function stripChapterJunk(text, joiner) {
+        return text
+            .split('\n')
+            .filter(line => !CHAPTER_JUNK_LINE.some(re => re.test(line.trim())))
+            .map(line => CHAPTER_JUNK_INLINE.reduce((s, re) => s.replace(re, joiner), line))
+            // Cutting "…, UUKANSHU đọc sách www… người" leaves ",  người".
+            .map(line => line.replace(/[ \t ]+/g, ' ').replace(/ ([,.!?，。！？])/g, '$1').trim())
+            .join('\n')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim();
+    }
+
+    // The site adds a hidden decoy .contentbox ("Đọc trên web…") — skip
+    // any box, or element inside one, that isn't rendered.
+    const isHidden = el => getComputedStyle(el).display === 'none';
+
     /**
-     * Rebuild the chapter exactly as it reads on screen — the mix of
-     * Vietnamese tokens and kept Chinese phrases — as plain text.
-     *
-     * The site blocks selection/copy, so this walks .contentbox itself
-     * instead of relying on the selection: <i> tokens contribute their
-     * rendered text (NOT the t attribute — that would give the Chinese
-     * source, not what's displayed), <br> becomes a newline, and every
-     * other element is descended into. Script-injected UI (tooltip,
-     * panel) lives outside .contentbox, so nothing of ours leaks in.
+     * Walk the visible .contentbox elements and build text from them.
+     * `token(i)` gives the text for one <i> segment, `sep(s)` normalizes
+     * the text nodes between segments; <br> is a newline. Site-inserted
+     * filler segments (exran*, no `v` dictionary attribute) are handled
+     * as separator text. The "@Bạn đang đọc bản lưu…" banner line is
+     * dropped, then ads are stripped.
      */
-    function chapterPlainText() {
-        const boxes = document.querySelectorAll('.contentbox');
-        if (!boxes.length) return '';
+    function walkChapter(token, sep, joiner) {
+        const boxes = [...document.querySelectorAll('.contentbox')].filter(b => !isHidden(b));
         const parts = [];
-        [...boxes].forEach(box => {
+        boxes.forEach(box => {
             let out = '';
-            // The markup indents each <i> onto its own source line, so the
-            // separator text nodes hold newlines that are NOT paragraph
-            // breaks. Collapse all inline whitespace to single spaces and
-            // let <br> be the only thing that starts a new line.
-            const flat = s => s.replace(/\s+/g, ' ');
             const walk = node => {
                 node.childNodes.forEach(n => {
                     if (n.nodeType === Node.TEXT_NODE) {
-                        out += flat(n.textContent);
+                        out += sep(n.textContent);
                     } else if (n.nodeType === Node.ELEMENT_NODE) {
                         if (n.tagName === 'BR') out += '\n';
                         else if (n.tagName === 'SCRIPT' || n.tagName === 'STYLE') return;
-                        else if (n.tagName === 'I') out += flat(n.textContent);
-                        else walk(n);
+                        else if (n.tagName === 'I') {
+                            out += n.hasAttribute('v') ? token(n) : sep(n.textContent);
+                        }
+                        else if (!isHidden(n)) walk(n);
                     }
                 });
             };
             walk(box);
-            // Drop the site's "@Bạn đang đọc bản lưu…" banner line, tidy
-            // per-line whitespace, and collapse runs of blank lines to one.
-            out = out
-                .split('\n')
-                .map(line => line.replace(/[ \t ]+/g, ' ').trim())
-                .filter((line, i) => !(i === 0 && line.startsWith('@')))
-                .join('\n')
-                .replace(/\n{3,}/g, '\n\n')
-                .trim();
-            if (out) parts.push(out);
+            const lines = out.split('\n').map(l => l.trim());
+            if (lines[0] && lines[0].startsWith('@')) lines.shift();
+            const text = stripChapterJunk(lines.join('\n'), joiner);
+            if (text) parts.push(text);
         });
         return parts.join('\n\n');
     }
 
-    async function copyChapterText() {
+    /**
+     * The chapter exactly as it reads on screen — the mix of Vietnamese
+     * tokens and kept Chinese phrases — as plain text. The site blocks
+     * selection/copy, so this reads the DOM. The markup indents each <i>
+     * onto its own source line, so inline whitespace collapses to single
+     * spaces and only <br> starts a new line.
+     */
+    function chapterPlainText() {
+        const flat = s => s.replace(/\s+/g, ' ');
+        return walkChapter(i => flat(i.textContent), flat, ' ');
+    }
+
+    /**
+     * The raw Chinese source, rebuilt from each segment's `t` attribute.
+     * The Vietnamese separators between segments carry the converted
+     * punctuation (", " for ，), so map it back to full-width and drop
+     * the spaces the conversion added.
+     */
+    function chapterChineseText() {
+        const sep = s => s
+            .replace(/\s+/g, '')
+            .replace(/\.{3,}/g, '……')
+            // Keep dots inside a word (a URL the junk filter still has to match).
+            .replace(/,/g, '，').replace(/\.(?!\w)/g, '。')
+            .replace(/\?/g, '？').replace(/!/g, '！')
+            .replace(/:/g, '：').replace(/;/g, '；');
+        return walkChapter(i => (i.getAttribute('t') || '').trim(), sep, '');
+    }
+
+    function chapterTitle() {
+        const el = document.getElementById('bookchapnameholder');
+        return el ? el.textContent.replace(/\s+/g, ' ').trim() : '';
+    }
+
+    // Parse a Chinese numeral (二, 十二, 一百零五, 两千…) into an integer, or NaN.
+    function parseChineseNumeral(s) {
+        const digits = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+        const units = { 十: 10, 百: 100, 千: 1000, 万: 10000 };
+        let total = 0, section = 0, num = 0, seen = false;
+        for (const ch of s) {
+            if (ch in digits) { num = digits[ch]; seen = true; }
+            else if (ch === '万') { total += (section + num) * 10000; section = 0; num = 0; seen = true; }
+            else if (ch in units) { section += (num || 1) * units[ch]; num = 0; seen = true; }
+            else return NaN;
+        }
+        return seen ? total + section + num : NaN;
+    }
+
+    /**
+     * Chapter number from the title: "Thứ 2 chương …" (the site's
+     * converted 第2章), "Chương 2", or a raw 第2章 / 第二章. null if none.
+     */
+    function chapterNumber(title) {
+        const m = title.match(/thứ\s*(\d+)\s*chương/i)
+            || title.match(/chương\s*(\d+)/i)
+            || title.match(/第\s*(\d+)\s*[章节回]/);
+        if (m) return parseInt(m[1], 10);
+        const zh = title.match(/第\s*([零〇一二两三四五六七八九十百千万]+)\s*[章节回]/);
+        if (zh) {
+            const n = parseChineseNumeral(zh[1]);
+            if (!isNaN(n)) return n;
+        }
+        return null;
+    }
+
+    function downloadChapterMarkdown() {
         const text = chapterPlainText();
         if (!text) {
             showNotification('Không tìm thấy nội dung chương trên trang', 'error');
             return;
         }
-        const ok = await copyToClipboard(text);
-        showNotification(ok
-            ? `Đã copy nội dung chương (${text.length.toLocaleString()} ký tự)`
-            : 'Copy thất bại', ok ? 'success' : 'error');
+        const title = chapterTitle();
+        const num = chapterNumber(title);
+        // Fall back to the chapter id in the URL (/truyen/host/1/book/chap/).
+        const chapId = window.location.pathname.split('/').filter(Boolean).pop() || 'chapter';
+        const filename = num != null
+            ? `ch${String(num).padStart(3, '0')}.md`
+            : `ch-${chapId}.md`;
+        // Single newlines are <br> line breaks in the chapter — make each one
+        // its own markdown paragraph so they don't get merged on render.
+        const paras = s => s.replace(/\n+/g, '\n\n');
+        const zh = chapterChineseText();
+        const md = (title ? `# ${title}\n\n` : '') + paras(text) + '\n'
+            + (zh ? `\n---\n\n## 原文\n\n${paras(zh)}\n` : '');
+
+        const url = URL.createObjectURL(new Blob([md], { type: 'text/markdown;charset=utf-8' }));
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showNotification(`Đã tải ${filename} (${text.length.toLocaleString()} ký tự)`, 'success');
+    }
+
+    // =====================================================================
+    // Export reading history (for the webnovel recommender project)
+    // =====================================================================
+
+    /**
+     * Download this origin's reading history — the same JSON the site's own
+     * "Tải xuống lịch sử đọc và name" produces ({tusach, name}), plus a meta
+     * block. The site's button builds a data: URL, which iPhone Safari
+     * won't download at ~650 KB; a Blob URL (as for chapters) works.
+     * localStorage is per origin, so run it once on each domain you read on.
+     */
+    function exportReadingHistory() {
+        try {
+            const now = new Date();
+            const data = {
+                name: {},
+                meta: { origin: location.host, exportedAt: now.toISOString(), ua: navigator.userAgent },
+            };
+            const ts = localStorage.getItem('tusach');
+            if (ts) data.tusach = ts;
+            // Per-book name dictionaries are keyed host+bookId, e.g. "qidian1051124128".
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                if (k !== 'tusach' && /^[a-z0-9]+?\d{3,}$/i.test(k)) data.name[k] = localStorage.getItem(k);
+            }
+            const count = ts ? ts.split('~/~').filter(Boolean).length : 0;
+            const device = /iPhone|iPad/.test(navigator.userAgent) ? 'iphone' : 'pc';
+            const filename = `dulieu-${device}-${location.host}-${now.toISOString().slice(0, 10)}.txt`;
+
+            const url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'text/plain;charset=utf-8' }));
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            showNotification(`Đã xuất ${count.toLocaleString()} truyện, ${Object.keys(data.name).length} name → ${filename}`, 'success');
+        } catch (e) {
+            reportError('Xuất lịch sử đọc thất bại', e);
+        }
     }
 
     // =====================================================================
@@ -1421,7 +1566,10 @@
             </label>
             <div class="stv-panel-row stv-panel-buttons">
                 <button id="stv-apply-btn" title="Chọn cụm theo budget cho chương này và lưu vào kho — tải lại trang để hiển thị">Áp dụng</button>
-                <button id="stv-copytext-btn" title="Copy nội dung chương đang đọc dưới dạng văn bản thuần (không kèm HTML)">Copy chương</button>
+                <button id="stv-copytext-btn" title="Tải nội dung chương đang đọc thành file markdown (vd. ch001.md)">Tải chương (.md)</button>
+            </div>
+            <div class="stv-panel-row stv-panel-buttons">
+                <button id="stv-export-history-btn" title="Tải lịch sử đọc + name của tên miền này (cho dự án gợi ý truyện)">Xuất lịch sử đọc</button>
             </div>
             <div class="stv-panel-row" id="stv-dict-row">
                 <span id="stv-dict-status">Từ điển: …</span>
@@ -1520,7 +1668,8 @@
 
         panelEl.querySelector('#stv-panel-close').addEventListener('click', togglePanel);
         panelEl.querySelector('#stv-apply-btn').addEventListener('click', applyBudgetNow);
-        panelEl.querySelector('#stv-copytext-btn').addEventListener('click', copyChapterText);
+        panelEl.querySelector('#stv-copytext-btn').addEventListener('click', downloadChapterMarkdown);
+        panelEl.querySelector('#stv-export-history-btn').addEventListener('click', exportReadingHistory);
 
         panelEl.querySelector('#stv-dict-btn').addEventListener('click', async () => {
             const btn = panelEl.querySelector('#stv-dict-btn');
