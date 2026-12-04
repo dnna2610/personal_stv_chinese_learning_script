@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         STV Chinese Learning Companion
 // @namespace    http://tampermonkey.net/
-// @version      2.19
+// @version      2.21
 // @description  Learn Chinese while reading: all learned phrases + N new (longest-first) kept phrases, pinyin/Hán-Việt/audio tooltips, download chapter as markdown
 // @author       You
 // @match        https://sangtacviet.com/truyen/*/*
@@ -1493,12 +1493,21 @@
      * won't download at ~650 KB; a Blob URL (as for chapters) works.
      * localStorage is per origin, so run it once on each domain you read on.
      */
-    function exportReadingHistory() {
+    async function exportReadingHistory() {
         try {
             const now = new Date();
+            // The log normally comes from the cache filled when the panel
+            // opened, so the download below still runs inside the tap's user
+            // activation on iOS. Awaiting IndexedDB here only if that failed.
+            readlogFlush();
+            const log = readlogMergeCurrent(readlogCache || await readlogGetAll().catch(e => {
+                reportError('Đọc nhật ký đọc thất bại', e);
+                return [];
+            }));
             const data = {
                 name: {},
                 meta: { origin: location.host, exportedAt: now.toISOString(), ua: navigator.userAgent },
+                readlog: log,
             };
             const ts = localStorage.getItem('tusach');
             if (ts) data.tusach = ts;
@@ -1519,10 +1528,482 @@
             a.click();
             a.remove();
             setTimeout(() => URL.revokeObjectURL(url), 1000);
-            showNotification(`Đã xuất ${count.toLocaleString()} truyện, ${Object.keys(data.name).length} name → ${filename}`, 'success');
+            showNotification(`Đã xuất ${count.toLocaleString()} truyện, ${Object.keys(data.name).length} name, ${log.length.toLocaleString()} lượt đọc → ${filename}`, 'success');
         } catch (e) {
             reportError('Xuất lịch sử đọc thất bại', e);
         }
+    }
+
+    // =====================================================================
+    // Reading log — HOW I read, for the recommender (the site only keeps
+    // "last chapter reached"). One record per visit:
+    //   read: a chapter page — active reading time, how far down the
+    //         chapter I got, its length in Chinese characters, where I came
+    //         from. Sequences of these show skimming, skipping ahead,
+    //         rereads, binges and the exact point a book lost me.
+    //   view: a book's info page — dwell time and the book's metadata.
+    //         Looking at a synopsis and not starting is a rejection signal.
+    // Records live in their own IndexedDB (never localStorage: the site
+    // fills that quota) and are saved every READLOG_FLUSH_MS, on chapter
+    // change and when the page is hidden, so iOS killing the tab loses
+    // little. Exported with "Xuất lịch sử đọc".
+    // =====================================================================
+
+    const READLOG_IDB = 'STV_READLOG_IDB';
+    const READLOG_STORE = 'events';
+    const READLOG_TICK_MS = 5000;
+    // No scroll/tap/key for this long = put down, not reading. Generous:
+    // a long screen of text on a phone can take a minute or two.
+    const READLOG_IDLE_MS = 120000;
+    const READLOG_FLUSH_MS = 15000;
+    // Back after this long on the same chapter = a new session (new record).
+    const READLOG_SESSION_GAP_MS = 10 * 60000;
+
+    let readlogIdbPromise = null;
+    let readlogCache = null;      // all stored records, prefetched when the panel opens
+    let readlogBroken = false;    // report an IndexedDB failure once, then stay quiet
+    const readlogSaved = new Map(); // records flushed during this page load (may postdate the cache)
+    const readlog = { cur: null, path: null, lastInteract: 0, lastTick: 0, lastFlush: 0, dirty: false };
+
+    function openReadlogIdb() {
+        if (readlogIdbPromise) return readlogIdbPromise;
+        readlogIdbPromise = new Promise((resolve, reject) => {
+            let req;
+            try {
+                req = indexedDB.open(READLOG_IDB, 1);
+            } catch (e) { readlogIdbPromise = null; reject(e); return; }
+            req.onupgradeneeded = () => {
+                const idb = req.result;
+                if (!idb.objectStoreNames.contains(READLOG_STORE)) {
+                    idb.createObjectStore(READLOG_STORE, { keyPath: 'id' });
+                }
+            };
+            req.onsuccess = () => {
+                const idb = req.result;
+                // Same iOS "database is closing" handling as the learning DB.
+                idb.onclose = () => { readlogIdbPromise = null; };
+                idb.onversionchange = () => {
+                    try { idb.close(); } catch (e) { /* ignore */ }
+                    readlogIdbPromise = null;
+                };
+                resolve(idb);
+            };
+            req.onerror = () => { readlogIdbPromise = null; reject(req.error); };
+        });
+        return readlogIdbPromise;
+    }
+
+    function withReadlogIdb(fn) {
+        return openReadlogIdb().then(fn).catch(e => {
+            if (e && (e.name === 'InvalidStateError' || e.name === 'AbortError')) {
+                readlogIdbPromise = null;
+                return openReadlogIdb().then(fn);
+            }
+            throw e;
+        });
+    }
+
+    function readlogPut(rec) {
+        return withReadlogIdb(idb => new Promise((resolve, reject) => {
+            const tx = idb.transaction(READLOG_STORE, 'readwrite');
+            tx.objectStore(READLOG_STORE).put(rec);
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error || new Error('tx aborted'));
+        }));
+    }
+
+    function readlogGetAll() {
+        return withReadlogIdb(idb => new Promise((resolve, reject) => {
+            const tx = idb.transaction(READLOG_STORE, 'readonly');
+            const req = tx.objectStore(READLOG_STORE).getAll();
+            req.onsuccess = () => resolve(req.result || []);
+            req.onerror = () => reject(req.error);
+        }));
+    }
+
+    /** Refresh readlogCache (called when the panel opens). */
+    function readlogPrefetch() {
+        readlogGetAll().then(all => { readlogCache = all; }).catch(() => { /* export falls back */ });
+    }
+
+    /** Stored records + the in-memory current one (newest copy wins). */
+    function readlogMergeCurrent(records) {
+        const byId = new Map(records.map(r => [r.id, r]));
+        readlogSaved.forEach((r, id) => byId.set(id, r));
+        if (readlog.cur && readlog.cur.active > 0) byId.set(readlog.cur.id, Object.assign({}, readlog.cur));
+        return [...byId.values()].sort((a, b) => a.start - b.start);
+    }
+
+    /** /truyen/<host>/1/<book>/[<chapter>/] → {host, book, chap|null}. */
+    function parseReaderPath(pathname) {
+        const p = pathname.split('/').filter(Boolean);
+        if (p[0] !== 'truyen' || p.length < 4) return null;
+        return { host: p[1], book: p[3], chap: p[4] || null };
+    }
+
+    /** Where this visit came from: previous chapter (in-page), referrer path, or external host. */
+    function readlogReferrer(prev) {
+        if (prev) return prev.chap ? `chap:${prev.chap}` : 'book';
+        if (!document.referrer) return '';
+        try {
+            const r = new URL(document.referrer);
+            return r.host === location.host ? r.pathname : `ext:${r.host}`;
+        } catch (e) { return ''; }
+    }
+
+    function readlogBookMeta() {
+        const bi = window.bookinfo || {};
+        const meta = p => (document.querySelector(`meta[property="${p}"]`) || {}).content || '';
+        const t = document.title.match(/ - (\d+) chương$/);
+        return {
+            name_zh: (bi.name || '').trim(),
+            author_zh: (bi.author || '').trim(),
+            name_vi: (bi.namevi || meta('og:novel:book_name')).trim(),
+            categories: meta('og:novel:category').trim(),
+            status: meta('og:novel:status').trim(),
+            chapters: t ? parseInt(t[1], 10) : null,
+        };
+    }
+
+    function readlogStart(loc, prev, ref) {
+        const now = Date.now();
+        const rec = {
+            id: now.toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+            v: 1,
+            type: loc.chap ? 'read' : 'view',
+            origin: location.host,
+            device: /iPhone|iPad/.test(navigator.userAgent) ? 'iphone' : 'pc',
+            host: loc.host,
+            book: loc.book,
+            chap: loc.chap,
+            start: now,
+            end: now,
+            active: 0,            // ms of visible, recently-interacted-with time
+            ref: ref !== undefined ? ref : readlogReferrer(prev),
+        };
+        if (loc.chap) Object.assign(rec, { title: '', num: null, zh: 0, depth: 0 });
+        else Object.assign(rec, readlogBookMeta());
+        readlog.cur = rec;
+        readlog.dirty = false;
+    }
+
+    function readlogFlush() {
+        const rec = readlog.cur;
+        if (!rec || !readlog.dirty || rec.active <= 0 || readlogBroken) return;
+        readlog.dirty = false;
+        readlog.lastFlush = Date.now();
+        const copy = Object.assign({}, rec);
+        readlogSaved.set(copy.id, copy);
+        readlogPut(copy).catch(e => {
+            readlogBroken = true;
+            reportError('Lưu nhật ký đọc thất bại', e);
+        });
+    }
+
+    /** Chapter title, number, length and reading depth from the DOM. */
+    function readlogMeasureChapter(rec) {
+        const holder = document.getElementById('bookchapnameholder');
+        const title = holder ? holder.textContent.replace(/\s+/g, ' ').trim() : '';
+        if (title && title !== '_') {
+            rec.title = title;
+            rec.num = chapterNumber(title);
+        }
+        const box = document.getElementById('maincontent');
+        if (!box) return;
+        // Length in Chinese characters (the standard measure; ~2–4k per
+        // chapter). Recounted until it settles — the site streams content.
+        if (rec.active < 60000 || !rec.zh) {
+            let n = 0;
+            box.querySelectorAll('i[t]').forEach(i => {
+                const m = (i.getAttribute('t') || '').match(/[一-鿿]/g);
+                if (m) n += m.length;
+            });
+            rec.zh = Math.max(rec.zh, n);
+        }
+        if (rec.zh) {
+            const r = box.getBoundingClientRect();
+            if (r.height > 0) {
+                const depth = Math.min(1, Math.max(0, (window.innerHeight - r.top) / r.height));
+                rec.depth = Math.max(rec.depth, Math.round(depth * 100) / 100);
+            }
+        }
+    }
+
+    function readlogTick() {
+        try {
+            const now = Date.now();
+            const dt = now - readlog.lastTick;
+            readlog.lastTick = now;
+
+            // "Chương sau" may swap the chapter in place (swift load /
+            // replaceState) — a new URL is a new visit.
+            if (location.pathname !== readlog.path) {
+                const prev = readlog.cur;
+                readlogFlush();
+                readlog.path = location.pathname;
+                const loc = parseReaderPath(location.pathname);
+                readlog.cur = null;
+                if (loc) readlogStart(loc, prev && prev.book === loc.book ? prev : null);
+            }
+            const rec = readlog.cur;
+            if (!rec) return;
+
+            const visible = document.visibilityState === 'visible';
+            if (visible && now - readlog.lastInteract < READLOG_IDLE_MS) {
+                rec.active += Math.min(dt, READLOG_TICK_MS * 2);
+                rec.end = now;
+                readlog.dirty = true;
+            }
+            if (rec.type === 'read' && visible) readlogMeasureChapter(rec);
+            if (now - readlog.lastFlush >= READLOG_FLUSH_MS) readlogFlush();
+        } catch (e) {
+            if (!readlogBroken) { readlogBroken = true; reportError('Nhật ký đọc lỗi', e); }
+        }
+    }
+
+    function startReadingLog() {
+        if (!window.indexedDB) return;
+        const now = Date.now();
+        readlog.lastTick = now;
+        readlog.lastInteract = now; // opening the page counts as interaction
+        const touch = () => { readlog.lastInteract = Date.now(); };
+        ['scroll', 'touchstart', 'keydown', 'mousedown', 'wheel'].forEach(ev =>
+            window.addEventListener(ev, touch, { passive: true, capture: true }));
+        let lastMove = 0;
+        window.addEventListener('mousemove', () => {
+            const t = Date.now();
+            if (t - lastMove > 5000) { lastMove = t; touch(); }
+        }, { passive: true });
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') {
+                readlogFlush();
+                return;
+            }
+            // Back after a long break on the same page: a new session.
+            const rec = readlog.cur;
+            touch();
+            readlog.lastTick = Date.now();
+            if (rec && Date.now() - rec.end > READLOG_SESSION_GAP_MS) {
+                readlogFlush();
+                readlogStart({ host: rec.host, book: rec.book, chap: rec.chap }, null, 'resume');
+            }
+        });
+        window.addEventListener('pagehide', readlogFlush);
+
+        readlogTick();
+        setInterval(readlogTick, READLOG_TICK_MS);
+    }
+
+    // =====================================================================
+    // Quick feedback ("📝 Ghi") — WHY I like or quit a book, in one or two
+    // taps. Implicit signals (time, depth, skipping) guess at that; a tag
+    // says it. Stored as `note` records in the reading-log DB, so they are
+    // exported with everything else.
+    // =====================================================================
+
+    // Edit freely — the recommender reads tags as plain strings.
+    const NOTE_VERDICTS = ['Rất hay', 'Hay', 'Tạm', 'Chán', 'Rất dở'];   // 5 → 1
+    const NOTE_TAGS = {
+        good: ['Văn hay', 'Hài thật', 'Main thông minh', 'Thiết lập hay', 'Phụ hay',
+               'Nhịp tốt', 'Ấm áp', 'Sáng tạo/nghề'],
+        bad: ['Văn kém', 'AI viết', 'Hài nhạt', 'Não tàn', 'Ức chế', 'Câu chương',
+              'Nhịp chậm', 'Sảng văn cũ', 'Ngược', 'Hậu cung', 'Quá nhiều nhân vật',
+              'Càng về sau càng dở', 'Ngừng ra chương'],
+    };
+
+    let noteModalEl = null;
+    let noteState = null;
+
+    /**
+     * Book name: the link above the chapter title, else the book page's
+     * bookinfo, else this book's entry in the site's reading history. The
+     * link holds a "_" placeholder until the chapter has loaded.
+     */
+    function noteBookName(loc) {
+        const usable = s => (s = (s || '').replace(/\s+/g, ' ').trim()) && s !== '_' ? s : '';
+        const holder = document.getElementById('bookchapnameholder');
+        const link = holder && holder.previousElementSibling;
+        const fromLink = link && link.tagName === 'A' ? usable(link.textContent) : '';
+        if (fromLink) return fromLink;
+        const fromInfo = usable((window.bookinfo || {}).namevi);
+        if (fromInfo) return fromInfo;
+        try {
+            for (const raw of (localStorage.getItem('tusach') || '').split('~/~')) {
+                if (!raw.includes(String(loc.book))) continue;
+                const e = JSON.parse(raw);
+                if (e.host === loc.host && String(e.id) === String(loc.book)) return usable(e.name);
+            }
+        } catch (e) { /* name is optional */ }
+        return '';
+    }
+
+    function buildNoteModal() {
+        if (noteModalEl) return noteModalEl;
+        const style = document.createElement('style');
+        style.textContent = `
+            #stv-note-overlay {
+                display: none; position: fixed; inset: 0; z-index: 10004;
+                background: rgba(0,0,0,0.5); align-items: center; justify-content: center;
+                padding: 12px; font-family: Arial, sans-serif;
+            }
+            #stv-note-modal {
+                background: #FAFAFA; color: #212121; width: 100%; max-width: 460px;
+                max-height: calc(100vh - 24px); overflow-y: auto; -webkit-overflow-scrolling: touch;
+                overscroll-behavior: contain; border-radius: 10px; padding: 14px;
+                box-shadow: 0 8px 32px rgba(0,0,0,0.4); font-size: 14px;
+            }
+            #stv-note-modal .stv-note-title { font-weight: bold; font-size: 15px; display: flex; justify-content: space-between; gap: 8px; }
+            #stv-note-modal .stv-note-sub { color: #757575; font-size: 12px; margin: 2px 0 8px; }
+            #stv-note-modal .stv-note-h { font-weight: bold; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: #546E7A; margin: 10px 0 6px; }
+            #stv-note-modal .stv-note-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+            #stv-note-modal .stv-note-chip {
+                all: revert; font: 14px Arial, sans-serif; padding: 7px 11px; border-radius: 16px;
+                border: 1px solid #B0BEC5; background: #fff; color: #263238; cursor: pointer;
+            }
+            #stv-note-modal .stv-note-chip.stv-on { background: #00897B; border-color: #00897B; color: #fff; }
+            #stv-note-modal .stv-note-bad .stv-note-chip.stv-on { background: #C62828; border-color: #C62828; }
+            #stv-note-modal textarea {
+                all: revert; box-sizing: border-box; width: 100%; min-height: 64px; margin-top: 4px;
+                font: 16px Arial, sans-serif; padding: 8px; border: 1px solid #B0BEC5; border-radius: 8px;
+                background: #fff; color: #212121;
+            }
+            #stv-note-modal .stv-note-actions { display: flex; gap: 8px; margin-top: 12px; }
+            #stv-note-modal .stv-note-actions button {
+                all: revert; flex: 1; font: bold 15px Arial, sans-serif; padding: 10px; border: 0;
+                border-radius: 8px; cursor: pointer; color: #fff; background: #00897B;
+            }
+            #stv-note-modal .stv-note-actions #stv-note-cancel { background: #90A4AE; }
+            #stv-note-modal .stv-note-prev { font-size: 12px; color: #616161; margin-top: 10px; }
+            #stv-note-modal .stv-note-prev div { padding: 3px 0; border-top: 1px solid #ECEFF1; }
+        `;
+        document.head.appendChild(style);
+
+        const chips = (list, group) => list.map(t =>
+            `<button type="button" class="stv-note-chip" data-group="${group}" data-v="${dbgEsc(t)}">${dbgEsc(t)}</button>`).join('');
+        noteModalEl = document.createElement('div');
+        noteModalEl.id = 'stv-note-overlay';
+        noteModalEl.innerHTML = `
+            <div id="stv-note-modal" role="dialog" aria-label="Ghi chú truyện">
+                <div class="stv-note-title"><span id="stv-note-book"></span><span id="stv-note-x" style="cursor:pointer;color:#757575">✕</span></div>
+                <div class="stv-note-sub" id="stv-note-chap"></div>
+                <div class="stv-note-h">Đánh giá</div>
+                <div class="stv-note-chips">${chips(NOTE_VERDICTS, 'verdict')}</div>
+                <div class="stv-note-chips" style="margin-top:6px">${chips(['Bỏ truyện', 'Đọc lại'], 'flag')}</div>
+                <div class="stv-note-h">Điểm cộng</div>
+                <div class="stv-note-chips">${chips(NOTE_TAGS.good, 'tag')}</div>
+                <div class="stv-note-h">Điểm trừ</div>
+                <div class="stv-note-chips stv-note-bad">${chips(NOTE_TAGS.bad, 'tag')}</div>
+                <div class="stv-note-h">Ghi chú</div>
+                <textarea id="stv-note-text" placeholder="Vì sao? (không bắt buộc)"></textarea>
+                <div class="stv-note-actions">
+                    <button type="button" id="stv-note-cancel">Huỷ</button>
+                    <button type="button" id="stv-note-save">Lưu</button>
+                </div>
+                <div class="stv-note-prev" id="stv-note-prev"></div>
+            </div>`;
+        document.body.appendChild(noteModalEl);
+
+        noteModalEl.addEventListener('click', e => {
+            if (e.target === noteModalEl) { closeNoteModal(); return; }
+            const chip = e.target.closest('.stv-note-chip');
+            if (!chip || !noteState) return;
+            const v = chip.dataset.v;
+            if (chip.dataset.group === 'verdict') {
+                // Single choice; tapping the chosen one clears it.
+                noteState.verdict = noteState.verdict === v ? null : v;
+                noteModalEl.querySelectorAll('[data-group="verdict"]').forEach(c =>
+                    c.classList.toggle('stv-on', c.dataset.v === noteState.verdict));
+            } else {
+                const set = chip.dataset.group === 'flag' ? noteState.flags : noteState.tags;
+                if (set.has(v)) set.delete(v); else set.add(v);
+                chip.classList.toggle('stv-on', set.has(v));
+            }
+        });
+        noteModalEl.querySelector('#stv-note-x').addEventListener('click', closeNoteModal);
+        noteModalEl.querySelector('#stv-note-cancel').addEventListener('click', closeNoteModal);
+        noteModalEl.querySelector('#stv-note-save').addEventListener('click', saveNote);
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape' && noteModalEl.style.display === 'flex') closeNoteModal();
+        });
+        return noteModalEl;
+    }
+
+    function openNoteModal() {
+        const loc = parseReaderPath(location.pathname);
+        if (!loc) { showNotification('Mở trang truyện hoặc chương để ghi chú', 'error'); return; }
+        const modal = buildNoteModal();
+        const holder = document.getElementById('bookchapnameholder');
+        const chapTitle = loc.chap && holder ? holder.textContent.replace(/\s+/g, ' ').trim() : '';
+        noteState = { loc, bookName: noteBookName(loc),chapTitle: chapTitle === '_' ? '' : chapTitle,
+                      verdict: null, flags: new Set(), tags: new Set() };
+        modal.querySelector('#stv-note-book').textContent = noteState.bookName || `${loc.host} ${loc.book}`;
+        modal.querySelector('#stv-note-chap').textContent = noteState.chapTitle || (loc.chap ? `Chương ${loc.chap}` : 'Trang giới thiệu truyện');
+        modal.querySelectorAll('.stv-note-chip').forEach(c => c.classList.remove('stv-on'));
+        modal.querySelector('#stv-note-text').value = '';
+        modal.style.display = 'flex';
+
+        // Earlier notes on this book, for context.
+        const prevEl = modal.querySelector('#stv-note-prev');
+        prevEl.innerHTML = '';
+        readlogGetAll().then(all => {
+            const mine = readlogMergeCurrent(all).filter(r =>
+                r.type === 'note' && r.host === loc.host && String(r.book) === String(loc.book));
+            if (!mine.length) return;
+            prevEl.innerHTML = '<b>Ghi chú trước</b>' + mine.slice(-5).reverse().map(r =>
+                `<div>${dbgEsc(new Date(r.start).toLocaleDateString('vi-VN'))}${r.num ? ` · ch.${r.num}` : ''} · ` +
+                dbgEsc([r.verdict, ...(r.flags || []), ...(r.tags || [])].filter(Boolean).join(', ')) +
+                (r.text ? ` — ${dbgEsc(r.text)}` : '') + '</div>').join('');
+        }).catch(() => { /* context only */ });
+    }
+
+    function closeNoteModal() {
+        if (noteModalEl) noteModalEl.style.display = 'none';
+        noteState = null;
+    }
+
+    function saveNote() {
+        const st = noteState;
+        if (!st) return;
+        const text = noteModalEl.querySelector('#stv-note-text').value.trim();
+        if (!st.verdict && !st.flags.size && !st.tags.size && !text) {
+            showNotification('Chọn ít nhất một đánh giá, thẻ hoặc ghi chú', 'error');
+            return;
+        }
+        const now = Date.now();
+        const rec = {
+            id: now.toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+            v: 1,
+            type: 'note',
+            origin: location.host,
+            device: /iPhone|iPad/.test(navigator.userAgent) ? 'iphone' : 'pc',
+            host: st.loc.host,
+            book: st.loc.book,
+            chap: st.loc.chap,
+            num: st.chapTitle ? chapterNumber(st.chapTitle) : null,
+            title: st.chapTitle,
+            book_name: st.bookName,
+            start: now,
+            end: now,
+            verdict: st.verdict,
+            flags: [...st.flags],     // "Bỏ truyện" (dropping it here), "Đọc lại" (rereading)
+            tags: [...st.tags],
+            text,
+        };
+        readlogSaved.set(rec.id, rec);
+        readlogPut(rec).then(() => {
+            showNotification('Đã lưu ghi chú', 'success');
+        }).catch(e => reportError('Lưu ghi chú thất bại', e));
+        closeNoteModal();
+    }
+
+    function addNoteButton() {
+        const button = document.createElement('button');
+        button.textContent = '📝 Ghi';
+        styleBarButton(button, '#8D6E63', '#6D4C41');
+        button.addEventListener('click', openNoteModal);
+        ensureButtonBar().appendChild(button);
     }
 
     // =====================================================================
@@ -1859,7 +2340,10 @@
     function togglePanel() {
         const panel = buildPanel();
         panel.style.display = panel.style.display === 'block' ? 'none' : 'block';
-        if (panel.style.display === 'block') updatePanelStats();
+        if (panel.style.display === 'block') {
+            updatePanelStats();
+            readlogPrefetch(); // so "Xuất lịch sử đọc" needs no await
+        }
     }
 
     /**
@@ -3174,9 +3658,11 @@
             addScanButton();
             addNewHighlightButton();
             addLearnButton();
+            addNoteButton();
             addDebugButton();
             watchForSiteOverlays(); // step aside when the site opens a dialog
             addKeyboardShortcut();
+            try { startReadingLog(); } catch (e) { reportError('Nhật ký đọc không khởi động được', e); }
             setupTooltipDelegation();
             monitorForNsbox();
             watchForChapterContent(); // renders keeps directly into the DOM
