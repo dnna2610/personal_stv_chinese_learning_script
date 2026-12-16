@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         STV Chinese Learning Companion
 // @namespace    http://tampermonkey.net/
-// @version      2.21
+// @version      2.22
 // @description  Learn Chinese while reading: all learned phrases + N new (longest-first) kept phrases, pinyin/Hán-Việt/audio tooltips, download chapter as markdown
 // @author       You
 // @match        https://sangtacviet.com/truyen/*/*
@@ -1434,9 +1434,46 @@
         return seen ? total + section + num : NaN;
     }
 
+    // Vietnamese number words, as the converter renders 一, 二, 二十五…
+    const VI_NUMERAL = {
+        'không': 0, 'linh': 0, 'lẻ': 0, 'một': 1, 'mốt': 1, 'hai': 2, 'ba': 3, 'bốn': 4, 'tư': 4,
+        'năm': 5, 'lăm': 5, 'sáu': 6, 'bảy': 7, 'bẩy': 7, 'tám': 8, 'chín': 9,
+        'mười': 'ten', 'mươi': 'tens', 'trăm': 100, 'nghìn': 1000, 'ngàn': 1000, 'vạn': 10000,
+    };
+
+    /** Parse Vietnamese number words (["hai","mươi","lăm"] → 25), or NaN. */
+    function parseVietnameseNumeral(words) {
+        let total = 0, section = 0, num = 0;
+        for (const w of words) {
+            const v = VI_NUMERAL[w];
+            if (v === undefined) return NaN;
+            if (v === 'ten') { section += 10; num = 0; }
+            else if (v === 'tens') { section += (num || 1) * 10; num = 0; }
+            else if (v === 100) { section += (num || 1) * 100; num = 0; }
+            else if (v >= 1000) { total += (section + num || 1) * v; section = 0; num = 0; }
+            else num = v;
+        }
+        return total + section + num;
+    }
+
+    /**
+     * Leading number words, when the title proper follows capitalized —
+     * "Hai Bắt đầu…" (二 开局…) but not "Hai người…". NaN if none.
+     */
+    function leadingVietnameseNumeral(title) {
+        const words = title.normalize('NFC').trim().split(/\s+/);
+        let k = 0;
+        while (k < words.length && VI_NUMERAL[words[k].toLowerCase()] !== undefined) k++;
+        if (!k) return NaN;
+        const next = words[k];
+        if (next !== undefined && !/^[\p{Lu}\d\p{P}]/u.test(next)) return NaN;
+        return parseVietnameseNumeral(words.slice(0, k).map(w => w.toLowerCase()));
+    }
+
     /**
      * Chapter number from the title: "Thứ 2 chương …" (the site's
-     * converted 第2章), "Chương 2", or a raw 第2章 / 第二章. null if none.
+     * converted 第2章), "Chương 2", a raw 第2章 / 第二章, a bare leading
+     * "005 …", or leading number words "Hai Bắt đầu …". null if none.
      */
     function chapterNumber(title) {
         const m = title.match(/thứ\s*(\d+)\s*chương/i)
@@ -1448,6 +1485,15 @@
             const n = parseChineseNumeral(zh[1]);
             if (!isNaN(n)) return n;
         }
+        const viThu = title.match(/thứ\s+([^\d]+?)\s+chương/i);
+        if (viThu) {
+            const n = parseVietnameseNumeral(viThu[1].normalize('NFC').toLowerCase().split(/\s+/));
+            if (!isNaN(n)) return n;
+        }
+        const lead = title.match(/^\s*(\d{1,5})(?!\d)(?:\s|[.:、,，)\]-]|$)/);
+        if (lead) return parseInt(lead[1], 10);
+        const vi = leadingVietnameseNumeral(title);
+        if (!isNaN(vi) && vi > 0) return vi;
         return null;
     }
 
@@ -1537,20 +1583,32 @@
     // =====================================================================
     // Reading log — HOW I read, for the recommender (the site only keeps
     // "last chapter reached"). One record per visit:
-    //   read: a chapter page — active reading time, how far down the
-    //         chapter I got, its length in Chinese characters, where I came
-    //         from. Sequences of these show skimming, skipping ahead,
-    //         rereads, binges and the exact point a book lost me.
+    //   read: a chapter page — time on it, how far down the chapter I got,
+    //         its length in Chinese characters, where I came from.
+    //         Sequences of these show skimming, skipping ahead, rereads,
+    //         binges and the exact point a book lost me.
     //   view: a book's info page — dwell time and the book's metadata.
     //         Looking at a synopsis and not starting is a rejection signal.
+    // Time is kept three ways: `active` (visible AND touched in the last
+    // READLOG_IDLE_MS: reading), `seen` (visible at all) and `listen` (the
+    // site's text-to-speech playing, screen on or off).
     // Records live in their own IndexedDB (never localStorage: the site
     // fills that quota) and are saved every READLOG_FLUSH_MS, on chapter
-    // change and when the page is hidden, so iOS killing the tab loses
-    // little. Exported with "Xuất lịch sử đọc".
+    // change and when the page is hidden. The current record is also
+    // mirrored, synchronously, into sessionStorage on every tick: iOS often
+    // drops an IndexedDB write made while the page is being left, so the
+    // next page load re-saves the mirror. Exported with "Xuất lịch sử đọc".
+    //
+    // v2 (2.22): the chapter box is found by its `cid` (the site renames
+    // #maincontent to #cld-<book>-<chap> once the text loads, which left
+    // zh/depth at 0 in v1); a reload of the same chapter (the site's "tap to
+    // load" placeholder reloads the page) continues the same record; one
+    // failed write no longer stops logging for the rest of the page.
     // =====================================================================
 
     const READLOG_IDB = 'STV_READLOG_IDB';
     const READLOG_STORE = 'events';
+    const READLOG_VERSION = 2;
     const READLOG_TICK_MS = 5000;
     // No scroll/tap/key for this long = put down, not reading. Generous:
     // a long screen of text on a phone can take a minute or two.
@@ -1558,20 +1616,31 @@
     const READLOG_FLUSH_MS = 15000;
     // Back after this long on the same chapter = a new session (new record).
     const READLOG_SESSION_GAP_MS = 10 * 60000;
+    // Timers are throttled when the screen is off; a TTS tick may be late.
+    const READLOG_LISTEN_CAP_MS = 60000;
+    const READLOG_OPEN_TIMEOUT_MS = 5000;
+    const READLOG_PENDING_KEY = 'STV_READLOG_PENDING';
 
     let readlogIdbPromise = null;
     let readlogCache = null;      // all stored records, prefetched when the panel opens
-    let readlogBroken = false;    // report an IndexedDB failure once, then stay quiet
-    const readlogSaved = new Map(); // records flushed during this page load (may postdate the cache)
-    const readlog = { cur: null, path: null, lastInteract: 0, lastTick: 0, lastFlush: 0, dirty: false };
+    const readlogSaved = new Map();   // records flushed during this page load (may postdate the cache)
+    const readlogUnsaved = new Map(); // flushed copies whose IndexedDB write has not succeeded yet
+    const readlog = {
+        cur: null, path: null, lastInteract: 0, lastTick: 0, lastFlush: 0, dirty: false,
+        pending: null,      // the previous page's record, from sessionStorage
+        failures: 0,        // consecutive failed writes (reported once at 3)
+        tickErrorShown: false,
+    };
 
     function openReadlogIdb() {
         if (readlogIdbPromise) return readlogIdbPromise;
-        readlogIdbPromise = new Promise((resolve, reject) => {
+        const p = new Promise((resolve, reject) => {
             let req;
             try {
                 req = indexedDB.open(READLOG_IDB, 1);
-            } catch (e) { readlogIdbPromise = null; reject(e); return; }
+            } catch (e) { reject(e); return; }
+            // iOS sometimes never answers an open; give up and retry later.
+            const timer = setTimeout(() => reject(new Error('IndexedDB open timed out')), READLOG_OPEN_TIMEOUT_MS);
             req.onupgradeneeded = () => {
                 const idb = req.result;
                 if (!idb.objectStoreNames.contains(READLOG_STORE)) {
@@ -1579,27 +1648,28 @@
                 }
             };
             req.onsuccess = () => {
+                clearTimeout(timer);
                 const idb = req.result;
                 // Same iOS "database is closing" handling as the learning DB.
-                idb.onclose = () => { readlogIdbPromise = null; };
+                idb.onclose = () => { if (readlogIdbPromise === p) readlogIdbPromise = null; };
                 idb.onversionchange = () => {
                     try { idb.close(); } catch (e) { /* ignore */ }
-                    readlogIdbPromise = null;
+                    if (readlogIdbPromise === p) readlogIdbPromise = null;
                 };
                 resolve(idb);
             };
-            req.onerror = () => { readlogIdbPromise = null; reject(req.error); };
+            req.onerror = () => { clearTimeout(timer); reject(req.error); };
         });
-        return readlogIdbPromise;
+        p.catch(() => { if (readlogIdbPromise === p) readlogIdbPromise = null; });
+        readlogIdbPromise = p;
+        return p;
     }
 
     function withReadlogIdb(fn) {
         return openReadlogIdb().then(fn).catch(e => {
-            if (e && (e.name === 'InvalidStateError' || e.name === 'AbortError')) {
-                readlogIdbPromise = null;
-                return openReadlogIdb().then(fn);
-            }
-            throw e;
+            // A connection iOS closed under us: reopen once and retry.
+            readlogIdbPromise = null;
+            return openReadlogIdb().then(fn);
         });
     }
 
@@ -1627,11 +1697,17 @@
         readlogGetAll().then(all => { readlogCache = all; }).catch(() => { /* export falls back */ });
     }
 
+    /** Anything worth keeping: read, looked at, or listened to. */
+    function readlogHasTime(rec) {
+        return !!rec && ((rec.active || 0) > 0 || (rec.seen || 0) > 0 || (rec.listen || 0) > 0);
+    }
+
     /** Stored records + the in-memory current one (newest copy wins). */
     function readlogMergeCurrent(records) {
         const byId = new Map(records.map(r => [r.id, r]));
+        if (readlog.pending) byId.set(readlog.pending.id, readlog.pending);
         readlogSaved.forEach((r, id) => byId.set(id, r));
-        if (readlog.cur && readlog.cur.active > 0) byId.set(readlog.cur.id, Object.assign({}, readlog.cur));
+        if (readlogHasTime(readlog.cur)) byId.set(readlog.cur.id, Object.assign({}, readlog.cur));
         return [...byId.values()].sort((a, b) => a.start - b.start);
     }
 
@@ -1652,6 +1728,16 @@
         } catch (e) { return ''; }
     }
 
+    /** How this page was opened: navigate | reload | back | tts (TTS auto-continue). */
+    function readlogNavType() {
+        if (/autocontinue/.test(location.hash)) return 'tts';
+        try {
+            const n = performance.getEntriesByType('navigation')[0];
+            if (n) return n.type === 'back_forward' ? 'back' : n.type;
+        } catch (e) { /* old WebKit */ }
+        return '';
+    }
+
     function readlogBookMeta() {
         const bi = window.bookinfo || {};
         const meta = p => (document.querySelector(`meta[property="${p}"]`) || {}).content || '';
@@ -1666,11 +1752,23 @@
         };
     }
 
-    function readlogStart(loc, prev, ref) {
+    function readlogStart(loc, prev, ref, nav) {
         const now = Date.now();
+        // Same chapter as the record the previous page left (the site's
+        // "tap to load" placeholder reloads the page; iOS reloads killed
+        // tabs): continue that record instead of starting a second one.
+        const p = readlog.pending;
+        if (!prev && ref === undefined && p && p.book === loc.book && p.chap === loc.chap &&
+            p.host === loc.host && now - p.end < READLOG_SESSION_GAP_MS) {
+            readlog.pending = null;
+            p.loads = (p.loads || 1) + 1;
+            readlog.cur = p;
+            readlog.dirty = true;
+            return;
+        }
         const rec = {
             id: now.toString(36) + '-' + Math.random().toString(36).slice(2, 8),
-            v: 1,
+            v: READLOG_VERSION,
             type: loc.chap ? 'read' : 'view',
             origin: location.host,
             device: /iPhone|iPad/.test(navigator.userAgent) ? 'iphone' : 'pc',
@@ -1679,8 +1777,12 @@
             chap: loc.chap,
             start: now,
             end: now,
-            active: 0,            // ms of visible, recently-interacted-with time
+            active: 0,            // ms visible AND recently interacted with
+            seen: 0,              // ms visible
+            listen: 0,            // ms of the site's TTS speaking
             ref: ref !== undefined ? ref : readlogReferrer(prev),
+            nav: nav || (prev ? 'inpage' : readlogNavType()),
+            loads: 1,
         };
         if (loc.chap) Object.assign(rec, { title: '', num: null, zh: 0, depth: 0 });
         else Object.assign(rec, readlogBookMeta());
@@ -1688,78 +1790,143 @@
         readlog.dirty = false;
     }
 
+    /** Synchronous copy of the current record that survives the page being torn down. */
+    function readlogStash() {
+        const rec = readlog.cur;
+        if (!readlogHasTime(rec)) return;
+        try { sessionStorage.setItem(READLOG_PENDING_KEY, JSON.stringify(rec)); } catch (e) { /* quota/private */ }
+    }
+
+    function readlogPersist(copy) {
+        readlogSaved.set(copy.id, copy);
+        readlogUnsaved.set(copy.id, copy);
+        readlogPut(copy).then(() => {
+            if (readlogUnsaved.get(copy.id) === copy) readlogUnsaved.delete(copy.id);
+            readlog.failures = 0;
+        }).catch(e => {
+            // Keep the copy in readlogUnsaved: the next flush retries it.
+            readlog.failures++;
+            if (readlog.failures === 3) reportError('Lưu nhật ký đọc thất bại (sẽ thử lại)', e);
+        });
+    }
+
     function readlogFlush() {
         const rec = readlog.cur;
-        if (!rec || !readlog.dirty || rec.active <= 0 || readlogBroken) return;
+        readlogUnsaved.forEach(r => { if (!rec || r.id !== rec.id) readlogPersist(r); });
+        if (!rec || !readlog.dirty || !readlogHasTime(rec)) return;
         readlog.dirty = false;
         readlog.lastFlush = Date.now();
-        const copy = Object.assign({}, rec);
-        readlogSaved.set(copy.id, copy);
-        readlogPut(copy).catch(e => {
-            readlogBroken = true;
-            reportError('Lưu nhật ký đọc thất bại', e);
-        });
+        readlogStash();
+        readlogPersist(Object.assign({}, rec));
+    }
+
+    /** The element holding this record's chapter text, if it is on the page. */
+    function readlogChapterBox(rec) {
+        const esc = s => (window.CSS && CSS.escape) ? CSS.escape(s) : String(s).replace(/["\\]/g, '\\$&');
+        return document.querySelector(`.contentbox[cid="${esc(rec.chap)}"]`)
+            || document.getElementById(`cld-${rec.book}-${rec.chap}`)
+            || document.getElementById('maincontent')
+            || (typeof window.contentcontainer === 'string' && document.getElementById(window.contentcontainer))
+            || null;
     }
 
     /** Chapter title, number, length and reading depth from the DOM. */
     function readlogMeasureChapter(rec) {
+        const box = readlogChapterBox(rec);
+        // Continuous-scroll mode appends chapters with a `chapname` and
+        // leaves the header holding the first chapter's title.
         const holder = document.getElementById('bookchapnameholder');
-        const title = holder ? holder.textContent.replace(/\s+/g, ' ').trim() : '';
+        const title = ((box && box.getAttribute('chapname')) || (holder ? holder.textContent : ''))
+            .replace(/\s+/g, ' ').trim();
         if (title && title !== '_') {
             rec.title = title;
             rec.num = chapterNumber(title);
         }
-        const box = document.getElementById('maincontent');
         if (!box) return;
         // Length in Chinese characters (the standard measure; ~2–4k per
         // chapter). Recounted until it settles — the site streams content.
-        if (rec.active < 60000 || !rec.zh) {
+        if ((rec.seen || 0) + (rec.listen || 0) < 90000 || !rec.zh) {
             let n = 0;
             box.querySelectorAll('i[t]').forEach(i => {
                 const m = (i.getAttribute('t') || '').match(/[一-鿿]/g);
                 if (m) n += m.length;
             });
-            rec.zh = Math.max(rec.zh, n);
+            rec.zh = Math.max(rec.zh || 0, n);
         }
         if (rec.zh) {
             const r = box.getBoundingClientRect();
             if (r.height > 0) {
                 const depth = Math.min(1, Math.max(0, (window.innerHeight - r.top) / r.height));
-                rec.depth = Math.max(rec.depth, Math.round(depth * 100) / 100);
+                rec.depth = Math.max(rec.depth || 0, Math.round(depth * 100) / 100);
             }
         }
     }
 
-    function readlogTick() {
+    /** The site's TTS (qtOnline.js `speaker`) or any speech/audio playing. */
+    function readlogListening() {
+        try { if (window.speaker && window.speaker.speaking) return true; } catch (e) { /* ignore */ }
+        try {
+            if (window.speechSynthesis && speechSynthesis.speaking && !speechSynthesis.paused) return true;
+        } catch (e) { /* ignore */ }
+        return false;
+    }
+
+    /** @param assumeVisible credit the last interval as visible (called as the page hides). */
+    function readlogTick(assumeVisible) {
         try {
             const now = Date.now();
-            const dt = now - readlog.lastTick;
+            const dt = Math.max(0, now - readlog.lastTick);
             readlog.lastTick = now;
 
-            // "Chương sau" may swap the chapter in place (swift load /
-            // replaceState) — a new URL is a new visit.
+            // A new URL is a new visit: full loads, "Chương sau" swift load
+            // (pushState) and continuous-scroll mode (replaceState).
             if (location.pathname !== readlog.path) {
                 const prev = readlog.cur;
+                const first = readlog.path === null;
                 readlogFlush();
                 readlog.path = location.pathname;
                 const loc = parseReaderPath(location.pathname);
                 readlog.cur = null;
-                if (loc) readlogStart(loc, prev && prev.book === loc.book ? prev : null);
+                if (loc) {
+                    if (first) readlogStart(loc, null);
+                    else readlogStart(loc, prev && prev.book === loc.book ? prev : null, undefined, 'inpage');
+                }
             }
             const rec = readlog.cur;
             if (!rec) return;
 
-            const visible = document.visibilityState === 'visible';
-            if (visible && now - readlog.lastInteract < READLOG_IDLE_MS) {
-                rec.active += Math.min(dt, READLOG_TICK_MS * 2);
+            const visible = assumeVisible === true || document.visibilityState === 'visible';
+            const listening = readlogListening();
+            let changed = false;
+            if (visible) {
+                rec.seen = (rec.seen || 0) + Math.min(dt, READLOG_TICK_MS * 2);
+                changed = true;
+                if (now - readlog.lastInteract < READLOG_IDLE_MS) rec.active += Math.min(dt, READLOG_TICK_MS * 2);
+            }
+            if (listening) {
+                rec.listen = (rec.listen || 0) + Math.min(dt, READLOG_LISTEN_CAP_MS);
+                changed = true;
+            }
+            if (rec.type === 'read' && (visible || listening)) readlogMeasureChapter(rec);
+            if (changed) {
                 rec.end = now;
                 readlog.dirty = true;
+                readlogStash();
             }
-            if (rec.type === 'read' && visible) readlogMeasureChapter(rec);
             if (now - readlog.lastFlush >= READLOG_FLUSH_MS) readlogFlush();
         } catch (e) {
-            if (!readlogBroken) { readlogBroken = true; reportError('Nhật ký đọc lỗi', e); }
+            // Report once, keep logging: one bad tick must not end the log.
+            if (!readlog.tickErrorShown) { readlog.tickErrorShown = true; reportError('Nhật ký đọc lỗi', e); }
         }
+    }
+
+    /** Re-save the record the previous page left in sessionStorage. */
+    function readlogRecoverPending() {
+        let p = null;
+        try { p = JSON.parse(sessionStorage.getItem(READLOG_PENDING_KEY) || 'null'); } catch (e) { p = null; }
+        if (!p || !p.id || !readlogHasTime(p)) return;
+        readlog.pending = p;
+        readlogPersist(Object.assign({}, p));
     }
 
     function startReadingLog() {
@@ -1767,8 +1934,9 @@
         const now = Date.now();
         readlog.lastTick = now;
         readlog.lastInteract = now; // opening the page counts as interaction
+        readlogRecoverPending();
         const touch = () => { readlog.lastInteract = Date.now(); };
-        ['scroll', 'touchstart', 'keydown', 'mousedown', 'wheel'].forEach(ev =>
+        ['scroll', 'touchstart', 'touchmove', 'keydown', 'mousedown', 'wheel'].forEach(ev =>
             window.addEventListener(ev, touch, { passive: true, capture: true }));
         let lastMove = 0;
         window.addEventListener('mousemove', () => {
@@ -1776,8 +1944,23 @@
             if (t - lastMove > 5000) { lastMove = t; touch(); }
         }, { passive: true });
 
+        // Catch in-page URL changes at once rather than on the next tick,
+        // so time is not credited to the wrong chapter.
+        const soon = () => setTimeout(() => readlogTick(), 0);
+        ['pushState', 'replaceState'].forEach(fn => {
+            const orig = history[fn];
+            if (typeof orig !== 'function') return;
+            history[fn] = function () {
+                const r = orig.apply(this, arguments);
+                soon();
+                return r;
+            };
+        });
+        window.addEventListener('popstate', soon);
+
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'hidden') {
+                readlogTick(true);   // credit the time up to now
                 readlogFlush();
                 return;
             }
@@ -1787,13 +1970,24 @@
             readlog.lastTick = Date.now();
             if (rec && Date.now() - rec.end > READLOG_SESSION_GAP_MS) {
                 readlogFlush();
-                readlogStart({ host: rec.host, book: rec.book, chap: rec.chap }, null, 'resume');
+                readlogStart({ host: rec.host, book: rec.book, chap: rec.chap }, null, 'resume', 'resume');
             }
         });
-        window.addEventListener('pagehide', readlogFlush);
+        window.addEventListener('pagehide', () => { readlogStash(); readlogFlush(); });
+        // Restored from the back/forward cache: a new visit to this chapter.
+        window.addEventListener('pageshow', e => {
+            if (!e.persisted) return;
+            touch();
+            readlog.lastTick = Date.now();
+            readlogFlush();
+            const loc = parseReaderPath(location.pathname);
+            readlog.path = location.pathname;
+            readlog.cur = null;
+            if (loc) readlogStart(loc, null, readlogReferrer(null), 'back');
+        });
 
         readlogTick();
-        setInterval(readlogTick, READLOG_TICK_MS);
+        setInterval(() => readlogTick(), READLOG_TICK_MS);
     }
 
     // =====================================================================
