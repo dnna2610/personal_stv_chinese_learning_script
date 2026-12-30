@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         STV Chinese Learning Companion
 // @namespace    http://tampermonkey.net/
-// @version      2.22
+// @version      2.23
 // @description  Learn Chinese while reading: all learned phrases + N new (longest-first) kept phrases, pinyin/Hán-Việt/audio tooltips, download chapter as markdown
 // @author       You
 // @match        https://sangtacviet.com/truyen/*/*
@@ -1539,17 +1539,36 @@
      * won't download at ~650 KB; a Blob URL (as for chapters) works.
      * localStorage is per origin, so run it once on each domain you read on.
      */
+    let exportWithoutLog = false; // the log could not be read; the next tap exports anyway
+
     async function exportReadingHistory() {
+        const btn = panelEl.querySelector('#stv-export-history-btn');
+        // The log normally comes from the cache filled when the panel opened.
+        // If it isn't there, load it and ask for a second tap: iOS only
+        // allows a download inside a tap, and that has expired after a wait.
+        if (!readlogCache && !exportWithoutLog) {
+            btn.disabled = true;
+            btn.textContent = 'Đang đọc nhật ký…';
+            try {
+                await readlogPrefetch();
+                btn.textContent = 'Bấm lại để tải về';
+                showNotification('Đã đọc xong nhật ký — bấm lại để tải về', 'info');
+            } catch (e) {
+                exportWithoutLog = true;
+                btn.textContent = 'Bấm lại để tải (thiếu nhật ký)';
+                reportError('Đọc nhật ký đọc thất bại. Tải lại trang rồi thử lại, hoặc bấm lại để tải bản thiếu nhật ký', e);
+            } finally {
+                btn.disabled = false;
+            }
+            return;
+        }
         try {
             const now = new Date();
-            // The log normally comes from the cache filled when the panel
-            // opened, so the download below still runs inside the tap's user
-            // activation on iOS. Awaiting IndexedDB here only if that failed.
+            const logMissing = !readlogCache;
+            exportWithoutLog = false;
+            btn.textContent = 'Xuất lịch sử đọc';
             readlogFlush();
-            const log = readlogMergeCurrent(readlogCache || await readlogGetAll().catch(e => {
-                reportError('Đọc nhật ký đọc thất bại', e);
-                return [];
-            }));
+            const log = readlogMergeCurrent(readlogCache || []);
             const data = {
                 name: {},
                 meta: { origin: location.host, exportedAt: now.toISOString(), ua: navigator.userAgent },
@@ -1573,8 +1592,10 @@
             document.body.appendChild(a);
             a.click();
             a.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
-            showNotification(`Đã xuất ${count.toLocaleString()} truyện, ${Object.keys(data.name).length} name, ${log.length.toLocaleString()} lượt đọc → ${filename}`, 'success');
+            // Safari asks before downloading and reads the blob only after
+            // the answer; revoking it sooner leaves the download stuck.
+            setTimeout(() => URL.revokeObjectURL(url), 5 * 60000);
+            showNotification(`${logMissing ? 'THIẾU NHẬT KÝ ĐỌC. ' : ''}Đã xuất ${count.toLocaleString()} truyện, ${Object.keys(data.name).length} name, ${log.length.toLocaleString()} lượt đọc → ${filename}`, logMissing ? 'error' : 'success');
         } catch (e) {
             reportError('Xuất lịch sử đọc thất bại', e);
         }
@@ -1619,6 +1640,7 @@
     // Timers are throttled when the screen is off; a TTS tick may be late.
     const READLOG_LISTEN_CAP_MS = 60000;
     const READLOG_OPEN_TIMEOUT_MS = 5000;
+    const READLOG_TX_TIMEOUT_MS = 10000;
     const READLOG_PENDING_KEY = 'STV_READLOG_PENDING';
 
     let readlogIdbPromise = null;
@@ -1673,28 +1695,52 @@
         });
     }
 
+    /**
+     * iOS can also leave a transaction unanswered on a connection that
+     * looks open. Abort it and drop the connection so the retry in
+     * withReadlogIdb starts fresh, instead of waiting forever.
+     */
+    function readlogTxTimeout(idb, tx, reject) {
+        const timer = setTimeout(() => {
+            reject(new Error('IndexedDB transaction timed out'));
+            try { tx.abort(); } catch (e) { /* already finished */ }
+            try { idb.close(); } catch (e) { /* ignore */ }
+        }, READLOG_TX_TIMEOUT_MS);
+        return () => clearTimeout(timer);
+    }
+
     function readlogPut(rec) {
         return withReadlogIdb(idb => new Promise((resolve, reject) => {
             const tx = idb.transaction(READLOG_STORE, 'readwrite');
+            const done = readlogTxTimeout(idb, tx, reject);
             tx.objectStore(READLOG_STORE).put(rec);
-            tx.oncomplete = resolve;
-            tx.onerror = () => reject(tx.error);
-            tx.onabort = () => reject(tx.error || new Error('tx aborted'));
+            tx.oncomplete = () => { done(); resolve(); };
+            tx.onerror = () => { done(); reject(tx.error); };
+            tx.onabort = () => { done(); reject(tx.error || new Error('tx aborted')); };
         }));
     }
 
     function readlogGetAll() {
         return withReadlogIdb(idb => new Promise((resolve, reject) => {
             const tx = idb.transaction(READLOG_STORE, 'readonly');
+            const done = readlogTxTimeout(idb, tx, reject);
             const req = tx.objectStore(READLOG_STORE).getAll();
-            req.onsuccess = () => resolve(req.result || []);
-            req.onerror = () => reject(req.error);
+            req.onsuccess = () => { done(); resolve(req.result || []); };
+            req.onerror = () => { done(); reject(req.error); };
+            tx.onabort = () => { done(); reject(tx.error || new Error('tx aborted')); };
         }));
     }
 
-    /** Refresh readlogCache (called when the panel opens). */
+    let readlogPrefetching = null;
+
+    /** Refresh readlogCache (called when the panel opens); joins a load already running. */
     function readlogPrefetch() {
-        readlogGetAll().then(all => { readlogCache = all; }).catch(() => { /* export falls back */ });
+        if (!readlogPrefetching) {
+            readlogPrefetching = readlogGetAll()
+                .then(all => { readlogCache = all; })
+                .finally(() => { readlogPrefetching = null; });
+        }
+        return readlogPrefetching;
     }
 
     /** Anything worth keeping: read, looked at, or listened to. */
@@ -2536,7 +2582,7 @@
         panel.style.display = panel.style.display === 'block' ? 'none' : 'block';
         if (panel.style.display === 'block') {
             updatePanelStats();
-            readlogPrefetch(); // so "Xuất lịch sử đọc" needs no await
+            readlogPrefetch().catch(() => { /* the export button retries */ }); // so "Xuất lịch sử đọc" needs no await
         }
     }
 
