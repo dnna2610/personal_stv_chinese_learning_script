@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         STV Chinese Learning Companion
 // @namespace    http://tampermonkey.net/
-// @version      2.23
+// @version      2.24
 // @description  Learn Chinese while reading: all learned phrases + N new (longest-first) kept phrases, pinyin/Hán-Việt/audio tooltips, download chapter as markdown
 // @author       You
 // @match        https://sangtacviet.com/truyen/*/*
@@ -1642,6 +1642,7 @@
     const READLOG_OPEN_TIMEOUT_MS = 5000;
     const READLOG_TX_TIMEOUT_MS = 10000;
     const READLOG_PENDING_KEY = 'STV_READLOG_PENDING';
+    const READLOG_OUTBOX_KEY = 'STV_READLOG_OUTBOX';
 
     let readlogIdbPromise = null;
     let readlogCache = null;      // all stored records, prefetched when the panel opens
@@ -1654,6 +1655,21 @@
         tickErrorShown: false,
     };
 
+    /**
+     * setTimeout for "the database never answered". iOS freezes background
+     * pages, and an overdue timer fires on waking before the database gets
+     * to reply, so a timer that is far too late waits once more.
+     */
+    function readlogDeadline(ms, fn) {
+        let timer;
+        const arm = () => {
+            const due = Date.now() + ms;
+            timer = setTimeout(() => { if (Date.now() - due > 2000) arm(); else fn(); }, ms);
+        };
+        arm();
+        return () => clearTimeout(timer);
+    }
+
     function openReadlogIdb() {
         if (readlogIdbPromise) return readlogIdbPromise;
         const p = new Promise((resolve, reject) => {
@@ -1662,7 +1678,7 @@
                 req = indexedDB.open(READLOG_IDB, 1);
             } catch (e) { reject(e); return; }
             // iOS sometimes never answers an open; give up and retry later.
-            const timer = setTimeout(() => reject(new Error('IndexedDB open timed out')), READLOG_OPEN_TIMEOUT_MS);
+            const done = readlogDeadline(READLOG_OPEN_TIMEOUT_MS, () => reject(new Error('IndexedDB open timed out')));
             req.onupgradeneeded = () => {
                 const idb = req.result;
                 if (!idb.objectStoreNames.contains(READLOG_STORE)) {
@@ -1670,7 +1686,7 @@
                 }
             };
             req.onsuccess = () => {
-                clearTimeout(timer);
+                done();
                 const idb = req.result;
                 // Same iOS "database is closing" handling as the learning DB.
                 idb.onclose = () => { if (readlogIdbPromise === p) readlogIdbPromise = null; };
@@ -1680,7 +1696,7 @@
                 };
                 resolve(idb);
             };
-            req.onerror = () => { clearTimeout(timer); reject(req.error); };
+            req.onerror = () => { done(); reject(req.error); };
         });
         p.catch(() => { if (readlogIdbPromise === p) readlogIdbPromise = null; });
         readlogIdbPromise = p;
@@ -1701,19 +1717,20 @@
      * withReadlogIdb starts fresh, instead of waiting forever.
      */
     function readlogTxTimeout(idb, tx, reject) {
-        const timer = setTimeout(() => {
+        return readlogDeadline(READLOG_TX_TIMEOUT_MS, () => {
             reject(new Error('IndexedDB transaction timed out'));
+            readlogIdbPromise = null; // never hand out the connection closed here
             try { tx.abort(); } catch (e) { /* already finished */ }
             try { idb.close(); } catch (e) { /* ignore */ }
-        }, READLOG_TX_TIMEOUT_MS);
-        return () => clearTimeout(timer);
+        });
     }
 
-    function readlogPut(rec) {
+    function readlogPutAll(recs) {
         return withReadlogIdb(idb => new Promise((resolve, reject) => {
             const tx = idb.transaction(READLOG_STORE, 'readwrite');
             const done = readlogTxTimeout(idb, tx, reject);
-            tx.objectStore(READLOG_STORE).put(rec);
+            const store = tx.objectStore(READLOG_STORE);
+            recs.forEach(rec => store.put(rec));
             tx.oncomplete = () => { done(); resolve(); };
             tx.onerror = () => { done(); reject(tx.error); };
             tx.onabort = () => { done(); reject(tx.error || new Error('tx aborted')); };
@@ -1843,27 +1860,64 @@
         try { sessionStorage.setItem(READLOG_PENDING_KEY, JSON.stringify(rec)); } catch (e) { /* quota/private */ }
     }
 
+    /**
+     * Unsaved records, kept in sessionStorage too: while the database is
+     * failing, a page change would otherwise lose everything read so far.
+     */
+    function readlogStashOutbox() {
+        try {
+            if (readlogUnsaved.size) {
+                sessionStorage.setItem(READLOG_OUTBOX_KEY, JSON.stringify([...readlogUnsaved.values()]));
+            } else {
+                sessionStorage.removeItem(READLOG_OUTBOX_KEY);
+            }
+        } catch (e) { /* quota/private */ }
+    }
+
+    let readlogSaving = null;
+
+    /**
+     * Write everything unsaved. One write at a time: queueing more behind a
+     * stuck one only makes them time out too. Rejects if the write failed;
+     * the records stay in readlogUnsaved and the next flush retries.
+     */
+    function readlogSaveUnsaved() {
+        if (readlogSaving) return readlogSaving;
+        readlogSaving = (async () => {
+            while (readlogUnsaved.size) {
+                const batch = [...readlogUnsaved.values()];
+                await readlogPutAll(batch);
+                batch.forEach(r => { if (readlogUnsaved.get(r.id) === r) readlogUnsaved.delete(r.id); });
+                readlogStashOutbox();
+                readlog.failures = 0;
+            }
+        })().catch(e => {
+            readlog.failures++;
+            if (readlog.failures === 3) {
+                reportError(`Lưu nhật ký đọc thất bại, đang giữ tạm ${readlogUnsaved.size} mục trong tab này (sẽ thử lại)`, e);
+            }
+            throw e;
+        }).finally(() => { readlogSaving = null; });
+        return readlogSaving;
+    }
+
     function readlogPersist(copy) {
         readlogSaved.set(copy.id, copy);
         readlogUnsaved.set(copy.id, copy);
-        readlogPut(copy).then(() => {
-            if (readlogUnsaved.get(copy.id) === copy) readlogUnsaved.delete(copy.id);
-            readlog.failures = 0;
-        }).catch(e => {
-            // Keep the copy in readlogUnsaved: the next flush retries it.
-            readlog.failures++;
-            if (readlog.failures === 3) reportError('Lưu nhật ký đọc thất bại (sẽ thử lại)', e);
-        });
+        readlogStashOutbox();
+        return readlogSaveUnsaved();
     }
 
     function readlogFlush() {
         const rec = readlog.cur;
-        readlogUnsaved.forEach(r => { if (!rec || r.id !== rec.id) readlogPersist(r); });
-        if (!rec || !readlog.dirty || !readlogHasTime(rec)) return;
-        readlog.dirty = false;
         readlog.lastFlush = Date.now();
-        readlogStash();
-        readlogPersist(Object.assign({}, rec));
+        if (rec && readlog.dirty && readlogHasTime(rec)) {
+            readlog.dirty = false;
+            readlogStash();
+            readlogPersist(Object.assign({}, rec)).catch(() => { /* reported, retried */ });
+        } else {
+            readlogSaveUnsaved().catch(() => { /* reported, retried */ });
+        }
     }
 
     /** The element holding this record's chapter text, if it is on the page. */
@@ -1968,11 +2022,18 @@
 
     /** Re-save the record the previous page left in sessionStorage. */
     function readlogRecoverPending() {
+        try {
+            JSON.parse(sessionStorage.getItem(READLOG_OUTBOX_KEY) || '[]').forEach(r => {
+                readlogSaved.set(r.id, r);
+                readlogUnsaved.set(r.id, r);
+            });
+        } catch (e) { /* unreadable outbox */ }
+        if (readlogUnsaved.size) readlogSaveUnsaved().catch(() => { /* reported, retried */ });
         let p = null;
         try { p = JSON.parse(sessionStorage.getItem(READLOG_PENDING_KEY) || 'null'); } catch (e) { p = null; }
         if (!p || !p.id || !readlogHasTime(p)) return;
         readlog.pending = p;
-        readlogPersist(Object.assign({}, p));
+        readlogPersist(Object.assign({}, p)).catch(() => { /* reported, retried */ });
     }
 
     function startReadingLog() {
@@ -2231,10 +2292,9 @@
             tags: [...st.tags],
             text,
         };
-        readlogSaved.set(rec.id, rec);
-        readlogPut(rec).then(() => {
+        readlogPersist(rec).then(() => {
             showNotification('Đã lưu ghi chú', 'success');
-        }).catch(e => reportError('Lưu ghi chú thất bại', e));
+        }).catch(e => reportError('Chưa lưu được ghi chú, đang giữ tạm trong tab này (sẽ thử lại)', e));
         closeNoteModal();
     }
 
